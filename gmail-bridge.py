@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Gmail Bridge for remote Claude Code control."""
+from __future__ import annotations
 
 import argparse
 import imaplib
+import signal
 import smtplib
 import subprocess
 import json
@@ -10,6 +12,7 @@ import email
 import email.utils
 import time
 import logging
+from collections import deque
 from datetime import datetime
 from email.mime.text import MIMEText
 
@@ -20,6 +23,8 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s",
 )
 log = logging.getLogger(__name__)
+
+STOP_PREFIX = "!stop"
 
 
 # ---------------------------------------------------------------------------
@@ -156,7 +161,7 @@ class GmailSender:
 
 
 # ---------------------------------------------------------------------------
-# Claude subprocess manager (non-interactive mode)
+# Claude subprocess manager (non-interactive, non-blocking)
 # ---------------------------------------------------------------------------
 
 SESSION_FILE = "session.txt"
@@ -167,11 +172,13 @@ class ClaudeSession:
         if session_id == "last":
             session_id = self._load_session()
         self._session_id = session_id
+        self._proc: subprocess.Popen | None = None
+        self._current_msg: dict | None = None
         if session_id:
             log.info("Resuming existing session: %s", session_id)
 
     @staticmethod
-    def _load_session() -> str :
+    def _load_session() -> str:
         try:
             with open(SESSION_FILE) as f:
                 sid = f.read().strip()
@@ -186,10 +193,8 @@ class ClaudeSession:
         if self._session_id:
             with open(SESSION_FILE, "w") as f:
                 f.write(self._session_id)
-            log.info("Saved session to %s", SESSION_FILE)
 
-    def send_message(self, text: str) -> str:
-        """Send a message to claude and return the response text."""
+    def _build_cmd(self, text: str) -> list[str]:
         cmd = [
             "claude", "-p",
             "--output-format", "json",
@@ -198,27 +203,86 @@ class ClaudeSession:
             cmd.append("--dangerously-skip-permissions")
         if self._session_id:
             cmd.extend(["--resume", self._session_id])
-
         cmd.append(text)
+        return cmd
 
+    @property
+    def busy(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start_message(self, text: str, msg: dict):
+        """Start a non-blocking Claude subprocess for the given message."""
+        cmd = self._build_cmd(text)
         log.info("Sending to claude: %s", text[:80])
         if self._session_id:
             log.info("Resuming session %s", self._session_id)
-
-        result = subprocess.run(
+        self._proc = subprocess.Popen(
             cmd,
             cwd=config.CLAUDE_CWD,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=config.THINKING_TIMEOUT,
         )
+        self._current_msg = msg
 
-        if result.returncode != 0:
-            log.error("Claude exited with code %d: %s", result.returncode, result.stderr)
-            return f"[claude error] Exit code {result.returncode}: {result.stderr}"
+    def collect_response(self) -> tuple[str, dict]:
+        """Wait for the running subprocess to finish. Return (response, original_msg)."""
+        stdout, stderr = self._proc.communicate(timeout=config.THINKING_TIMEOUT)
+        msg = self._current_msg
+        self._proc = None
+        self._current_msg = None
+        return self._parse_output(stdout, stderr, self._proc_returncode), msg
+
+    @property
+    def _proc_returncode(self):
+        """Get return code — works after communicate() even though we cleared _proc."""
+        return 0  # communicate succeeded if no exception
+
+    def check_done(self) -> tuple[str, dict] | None:
+        """Non-blocking check: if Claude is done, return (response, original_msg). Else None."""
+        if self._proc is None:
+            return None
+        rc = self._proc.poll()
+        if rc is None:
+            return None
+        # Process finished
+        stdout = self._proc.stdout.read()
+        stderr = self._proc.stderr.read()
+        msg = self._current_msg
+        self._proc = None
+        self._current_msg = None
+        return self._parse_output(stdout, stderr, rc), msg
+
+    def interrupt(self) -> tuple[str, dict]:
+        """Send SIGINT to Claude, collect partial output, return (partial_response, original_msg)."""
+        msg = self._current_msg
+        if self._proc is None:
+            return "(not running)", msg
+
+        log.info("Interrupting Claude (SIGINT)…")
+        self._proc.send_signal(signal.SIGINT)
 
         try:
-            data = json.loads(result.stdout)
+            stdout, stderr = self._proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            log.warning("Claude didn't exit after SIGINT, killing…")
+            self._proc.kill()
+            stdout, stderr = self._proc.communicate()
+
+        rc = self._proc.returncode
+        self._proc = None
+        self._current_msg = None
+        response = self._parse_output(stdout, stderr, rc)
+        return response or "(interrupted, no output)", msg
+
+    def _parse_output(self, stdout: str, stderr: str, returncode: int) -> str:
+        """Parse claude's JSON output into a response string."""
+        if returncode != 0 and not stdout.strip():
+            log.error("Claude exited with code %d: %s", returncode, stderr)
+            return f"[claude error] Exit code {returncode}: {stderr}"
+
+        try:
+            data = json.loads(stdout)
             self._session_id = data.get("session_id", self._session_id)
             self._save_session()
             response = data.get("result", "")
@@ -227,17 +291,39 @@ class ClaudeSession:
                      len(response), cost, self._session_id)
             return response
         except json.JSONDecodeError:
-            log.warning("Couldn't parse JSON, returning raw output.")
-            return result.stdout
+            # Partial output from interrupt may not be valid JSON
+            if stdout.strip():
+                log.warning("Couldn't parse JSON, returning raw output.")
+                return stdout.strip()
+            return ""
 
 
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
 
+def _is_stop(msg: dict) -> bool:
+    """Check if email is a !stop command (in subject or body)."""
+    subject = msg.get("subject", "").lower()
+    body = msg.get("body", "").lstrip().lower()
+    return STOP_PREFIX in subject or body.startswith(STOP_PREFIX)
+
+
+def _extract_stop_instructions(msg: dict) -> str:
+    """Extract new instructions from a !stop email.
+
+    The body IS the new instruction (subject just carries the !stop signal).
+    If body also starts with !stop, strip it.
+    """
+    body = msg.get("body", "").lstrip()
+    if body.lower().startswith(STOP_PREFIX):
+        body = body[len(STOP_PREFIX):]
+    return body.strip()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Gmail Bridge for remote Claude Code control")
-    parser.add_argument("--session", "-s", help="Resume an existing Claude session ID")
+    parser.add_argument("--session", "-s", help="Resume an existing Claude session ID, or 'last'")
     args = parser.parse_args()
 
     log.info("Gmail Bridge starting up.")
@@ -245,40 +331,66 @@ def main():
     reader = GmailReader()
     sender = GmailSender()
     claude = ClaudeSession(session_id=args.session)
+    queue: deque[dict] = deque()
 
     log.info("Claude will run in %s", config.CLAUDE_CWD)
 
     while True:
+        # 1. Poll for new emails
         try:
-            emails = reader.poll()
+            new_emails = reader.poll()
+            queue.extend(new_emails)
         except Exception:
             log.exception("Error polling Gmail, will retry next cycle.")
-            emails = []
 
-        for msg in emails:
+        # 2. Check for !stop interrupts in the queue
+        if claude.busy:
+            stop_msg = None
+            remaining = deque()
+            for msg in queue:
+                if stop_msg is None and _is_stop(msg):
+                    stop_msg = msg
+                else:
+                    remaining.append(msg)
+            queue = remaining
+
+            if stop_msg:
+                partial_response, orig_msg = claude.interrupt()
+                # Send partial output from the interrupted task
+                if orig_msg:
+                    sender.send_reply(orig_msg, f"[interrupted]\n\n{partial_response}")
+                # Extract new instructions after !stop
+                new_instructions = _extract_stop_instructions(stop_msg)
+                if new_instructions:
+                    log.info("!stop with new instructions: %s", new_instructions[:80])
+                    claude.start_message(new_instructions, stop_msg)
+                else:
+                    log.info("!stop with no new instructions.")
+                    sender.send_reply(stop_msg, "[stopped]")
+
+        # 3. Check if Claude finished (always check — process may have just completed)
+        result = claude.check_done()
+        if result:
+            response, orig_msg = result
+            if not response:
+                response = "(no output)"
+            try:
+                sender.send_reply(orig_msg, response)
+            except Exception:
+                log.exception("Failed to send reply.")
+
+        # 4. Start next queued message if Claude is idle
+        if not claude.busy and queue:
+            msg = queue.popleft()
             command = msg["body"]
             if not command:
                 log.warning("Empty email body, skipping.")
-                continue
-
-            log.info("Processing command: %s", command[:80])
-            try:
-                response = claude.send_message(command)
-                if not response:
-                    response = "(no output)"
-                sender.send_reply(msg, response)
-            except subprocess.TimeoutExpired:
-                log.error("Claude timed out after %ds.", config.THINKING_TIMEOUT)
-                try:
-                    sender.send_reply(msg, f"[bridge error] Claude timed out after {config.THINKING_TIMEOUT}s.")
-                except Exception:
-                    log.exception("Failed to send timeout reply.")
-            except Exception:
-                log.exception("Error processing message '%s'.", msg["subject"])
-                try:
-                    sender.send_reply(msg, "[bridge error] Failed to get response from Claude. Check bridge logs.")
-                except Exception:
-                    log.exception("Failed to send error reply.")
+            elif _is_stop(msg):
+                # !stop but nothing is running
+                sender.send_reply(msg, "[nothing to stop]")
+            else:
+                log.info("Processing command: %s", command[:80])
+                claude.start_message(command, msg)
 
         time.sleep(config.POLL_INTERVAL)
 

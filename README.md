@@ -61,10 +61,19 @@ The bridge polls for matching emails, sends the body to Claude, and replies with
 
 Sessions persist to `session.txt` so you can stop/restart the bridge without losing conversation context.
 
+### Interrupting Claude
+
+If Claude is working on something and you want to interrupt (like pressing Esc in the terminal), send an email with `!stop` at the start of the body:
+
+- **`!stop`** — interrupts Claude, emails back any partial output, stops.
+- **`!stop <new instructions>`** — interrupts Claude, emails back partial output, then immediately starts working on the new instructions.
+
+Emails sent while Claude is busy are queued and processed in order once it finishes. `!stop` emails jump the queue.
+
 ## How It Works
 
 - **IMAP polling** fetches unread emails matching the configured subject prefix from allowed senders (server-side filtered)
-- **Claude subprocess** runs `claude -p` in non-interactive mode with `--resume` for conversation continuity
+- **Non-blocking subprocess** runs `claude -p` with `--resume` for conversation continuity. The bridge keeps polling while Claude works, enabling interrupt support and email queuing.
 - **SMTP reply** sends Claude's response back in-thread
 - **DKIM verification** on external senders to prevent spoofing (self-sent Gmail is inherently trusted)
 
@@ -79,7 +88,7 @@ All config lives in `.env` (see `.env.example`):
 | `ALLOWED_SENDERS` | yes | | Comma-separated allowed sender addresses |
 | `CLAUDE_CWD` | yes | | Working directory for Claude |
 | `KEY_FILE` | | `key.txt` | Path to Gmail app password file |
-| `POLL_INTERVAL` | | `10` | Seconds between inbox checks |
+| `POLL_INTERVAL` | | `30` | Seconds between inbox checks |
 | `THINKING_TIMEOUT` | | `1800` | Max seconds to wait for Claude (30 min) |
 | `DANGEROUSLY_SKIP_PERMISSIONS` | | `false` | Bypass Claude permission checks (only for trusted projects) |
 
