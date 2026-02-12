@@ -1,0 +1,7 @@
+key.txt
+session.txt
+__pycache__/
+*.pyc
+venv/
+.env
+.claude/
