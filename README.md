@@ -1,10 +1,11 @@
 # Gmail Bridge
 
-Control a Claude Code session remotely via Gmail. Send emails from your phone, the bridge pipes them to Claude running on your laptop, and emails responses back.
+Control Claude Code sessions remotely via Gmail. Send emails from your phone, the bridge pipes them to Claude running on your laptop, and emails responses back. Supports multiple projects simultaneously.
 
 ```
-You (phone)  ──email──>  gmail-bridge.py  ──subprocess──>  claude -p
-             <──email──                   <──json───────
+You (phone)  ──email──>  gmail-bridge.py  ──subprocess──>  claude -p (project A)
+             <──email──                   ──subprocess──>  claude -p (project B)
+                                          ...
 ```
 
 ## Setup
@@ -20,16 +21,30 @@ You (phone)  ──email──>  gmail-bridge.py  ──subprocess──>  claud
 
 ```bash
 cp .env.example .env
+cp projects.example.json projects.json
 ```
 
-Edit `.env` with your values:
+Edit `.env` with your Gmail credentials:
 
 ```bash
 GMAIL_ADDRESS=you@gmail.com
 ALLOWED_SENDERS=you@gmail.com
-CLAUDE_CWD=/path/to/your/project
-SUBJECT_PREFIX=[pick-a-secret-token]
 ```
+
+Edit `projects.json` with your projects:
+
+```json
+[
+  {
+    "prefix": "[your-token]",
+    "cwd": "/path/to/your/project",
+    "session_file": "session-project.txt",
+    "skip_permissions": false
+  }
+]
+```
+
+Each project gets its own email prefix (acts as a passphrase), working directory, session file, and permission setting.
 
 ### 3. Install
 
@@ -40,77 +55,84 @@ pip install -r requirements.txt
 ### 4. Run
 
 ```bash
-# Fresh session
+# Resume previous sessions (default)
 python gmail-bridge.py
 
-# Resume previous session
-python gmail-bridge.py --session last
-
-# Resume specific session
-python gmail-bridge.py --session <session-uuid>
+# Fresh sessions for all projects
+python gmail-bridge.py --session new
 ```
 
 ## Usage
 
 Send yourself an email:
 
-- **Subject:** Must start with your configured `SUBJECT_PREFIX`
+- **Subject:** Must contain your project's `prefix` (e.g., `[my-token]`)
 - **Body:** Your message to Claude
 
-The bridge polls for matching emails, sends the body to Claude, and replies with `[<prefix>-reply <timestamp>]`.
+The bridge routes each email to the correct project based on the prefix, sends the body to Claude, and replies with `[<prefix>-reply <timestamp>]`.
 
-Sessions persist to `session.txt` so you can stop/restart the bridge without losing conversation context.
+Sessions persist per-project so you can stop/restart the bridge without losing conversation context.
 
 ### Interrupting Claude
 
-If Claude is working on something and you want to interrupt (like pressing Esc in the terminal), send an email with `!stop` at the start of the body:
+If Claude is working and you want to interrupt, send an email with `!stop` in the subject or body:
 
-- **`!stop`** — interrupts Claude, emails back any partial output, stops.
-- **`!stop <new instructions>`** — interrupts Claude, emails back partial output, then immediately starts working on the new instructions.
+- **Subject:** `[my-token] !stop` / **Body:** *(empty)* — interrupts, emails back partial output
+- **Subject:** `[my-token] !stop` / **Body:** `do this instead` — interrupts, then starts new instructions
+- **Subject:** `[my-token]` / **Body:** `!stop do this instead` — same effect
 
-Emails sent while Claude is busy are queued and processed in order once it finishes. `!stop` emails jump the queue.
+Emails sent while Claude is busy are queued and processed in order. `!stop` emails jump the queue. Each project has its own independent queue.
 
 ## How It Works
 
-- **IMAP polling** fetches unread emails matching the configured subject prefix from allowed senders (server-side filtered)
+- **IMAP polling** fetches unread emails matching any configured prefix from allowed senders (server-side filtered)
+- **Per-project routing** directs emails to the correct Claude session based on subject prefix
 - **Non-blocking subprocess** runs `claude -p` with `--resume` for conversation continuity. The bridge keeps polling while Claude works, enabling interrupt support and email queuing.
 - **SMTP reply** sends Claude's response back in-thread
 - **DKIM verification** on external senders to prevent spoofing (self-sent Gmail is inherently trusted)
 
 ## Config Reference
 
-All config lives in `.env` (see `.env.example`):
+### `.env` — Gmail credentials (shared)
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `GMAIL_ADDRESS` | yes | | Your Gmail address |
-| `SUBJECT_PREFIX` | yes | | Email subject filter (acts as a passphrase) |
 | `ALLOWED_SENDERS` | yes | | Comma-separated allowed sender addresses |
-| `CLAUDE_CWD` | yes | | Working directory for Claude |
 | `KEY_FILE` | | `key.txt` | Path to Gmail app password file |
 | `POLL_INTERVAL` | | `30` | Seconds between inbox checks |
 | `THINKING_TIMEOUT` | | `1800` | Max seconds to wait for Claude (30 min) |
-| `DANGEROUSLY_SKIP_PERMISSIONS` | | `false` | Bypass Claude permission checks (only for trusted projects) |
+
+### `projects.json` — Project definitions
+
+| Field | Required | Default | Description |
+|-------|----------|---------|-------------|
+| `prefix` | yes | | Email subject prefix (acts as a passphrase) |
+| `cwd` | yes | | Working directory for Claude |
+| `session_file` | | `session.txt` | File to persist session ID |
+| `skip_permissions` | | `false` | Bypass Claude permission checks |
 
 ## File Structure
 
 ```
 gmail-bridge/
-  gmail-bridge.py    # main script
-  config.py          # reads config from .env
-  .env.example       # config template
-  .env               # your config (gitignored)
-  key.txt            # Gmail app password (gitignored)
-  session.txt        # current session ID (gitignored)
-  requirements.txt   # pip dependencies
+  gmail-bridge.py          # main script
+  config.py                # reads .env and projects.json
+  .env.example             # Gmail config template
+  .env                     # your Gmail config (gitignored)
+  projects.example.json    # project config template
+  projects.json            # your projects (gitignored)
+  key.txt                  # Gmail app password (gitignored)
+  session-*.txt            # per-project session IDs (gitignored)
+  requirements.txt         # pip dependencies
   .gitignore
 ```
 
 ## Security Notes
 
-- **Subject prefix as passphrase**: Only emails whose subject starts with your `SUBJECT_PREFIX` are processed. Choose something unguessable — it acts as a shared secret.
+- **Subject prefix as passphrase**: Each project has its own prefix. Choose something unguessable.
 - **Sender whitelist**: Only emails from addresses in `ALLOWED_SENDERS` are processed.
-- **DKIM verification**: For external senders, the bridge checks Gmail's `Authentication-Results` header to verify `dkim=pass` for `gmail.com`. This is cryptographic proof the email was actually sent from that Google account — not just a spoofed `From` header. Self-sent emails (your address to yourself) skip this check since they never leave Google's servers and can't be externally spoofed.
-- **Secrets**: App password in `key.txt` and config in `.env` are both gitignored.
-- **Permissions**: `DANGEROUSLY_SKIP_PERMISSIONS` is off by default. When disabled, Claude will respect its normal permission model (and may block on prompts that can't be answered via email). Only enable on trusted projects.
-- Claude reads the project's `CLAUDE.md` from the configured working directory.
+- **DKIM verification**: For external senders, the bridge verifies Gmail's `Authentication-Results` header for `dkim=pass`. Self-sent emails skip this check since they never leave Google's servers.
+- **Secrets**: App password in `key.txt`, credentials in `.env`, and project config in `projects.json` are all gitignored.
+- **Permissions**: `skip_permissions` is per-project and off by default. Only enable on trusted projects.
+- Claude reads each project's `CLAUDE.md` from its configured working directory.

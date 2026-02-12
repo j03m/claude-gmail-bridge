@@ -1,5 +1,6 @@
 key.txt
-session.txt
+session-*.txt
+projects.json
 __pycache__/
 *.pyc
 venv/

@@ -1,3 +1,4 @@
+import json
 import os
 
 def _load_env():
@@ -15,11 +16,17 @@ def _load_env():
 
 _load_env()
 
+# Gmail credentials (shared across all projects)
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]
 KEY_FILE = os.environ.get("KEY_FILE", "key.txt")
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "10"))
-SUBJECT_PREFIX = os.environ["SUBJECT_PREFIX"]
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "30"))
 ALLOWED_SENDERS = [s.strip() for s in os.environ["ALLOWED_SENDERS"].split(",")]
-CLAUDE_CWD = os.environ["CLAUDE_CWD"]
 THINKING_TIMEOUT = int(os.environ.get("THINKING_TIMEOUT", "1800"))
-DANGEROUSLY_SKIP_PERMISSIONS = os.environ.get("DANGEROUSLY_SKIP_PERMISSIONS", "false").lower() == "true"
+
+# Projects (each with its own prefix, cwd, session, permissions)
+PROJECTS_FILE = os.environ.get("PROJECTS_FILE", "projects.json")
+
+def load_projects() -> list[dict]:
+    path = os.path.join(os.path.dirname(__file__), PROJECTS_FILE)
+    with open(path) as f:
+        return json.load(f)

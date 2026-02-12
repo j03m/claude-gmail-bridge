@@ -1,0 +1,8 @@
+[
+  {
+    "prefix": "[your-token]",
+    "cwd": "/path/to/your/project",
+    "session_file": "session-project.txt",
+    "skip_permissions": false
+  }
+]
