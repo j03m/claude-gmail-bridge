@@ -99,8 +99,9 @@ gmail-bridge/
 
 ## Security Notes
 
-- Sender whitelist + subject prefix filtering
-- DKIM verification for external senders
-- App password in `key.txt` and secrets in `.env`, both gitignored
-- `DANGEROUSLY_SKIP_PERMISSIONS` is off by default — enable only on trusted projects
-- Claude reads the project's `CLAUDE.md` from the configured working directory
+- **Subject prefix as passphrase**: Only emails whose subject starts with your `SUBJECT_PREFIX` are processed. Choose something unguessable — it acts as a shared secret.
+- **Sender whitelist**: Only emails from addresses in `ALLOWED_SENDERS` are processed.
+- **DKIM verification**: For external senders, the bridge checks Gmail's `Authentication-Results` header to verify `dkim=pass` for `gmail.com`. This is cryptographic proof the email was actually sent from that Google account — not just a spoofed `From` header. Self-sent emails (your address to yourself) skip this check since they never leave Google's servers and can't be externally spoofed.
+- **Secrets**: App password in `key.txt` and config in `.env` are both gitignored.
+- **Permissions**: `DANGEROUSLY_SKIP_PERMISSIONS` is off by default. When disabled, Claude will respect its normal permission model (and may block on prompts that can't be answered via email). Only enable on trusted projects.
+- Claude reads the project's `CLAUDE.md` from the configured working directory.
